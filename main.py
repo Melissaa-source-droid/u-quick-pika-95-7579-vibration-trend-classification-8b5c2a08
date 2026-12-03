@@ -62,6 +62,13 @@ RISE_LOG = 0.15        # end-vs-mid-post level ratio for a rise: a
                        # strict for slow rises with short post windows
                        # (a dense n=30000 rise read as a step)
 RESTART_GAP = 7.0      # a gap this long before a brief rise = restart
+HINGE_RATIO = 0.8      # an accelerating (quadratic) rise is accepted
+                       # only when its hinge fit beats the linear hinge
+                       # fit by this SSE ratio (S02: 0.67, H05: 0.09;
+                       # linear rises S01/S03 and steps sit at 0.98+)
+HINGE_GRID = 0.5       # onset grid step, in days, for the hinge fit
+HINGE_PRE_DAYS = 25.0  # hinge fit window starts this far before departure
+HINGE_MAX_PTS = 400    # raw readings subsampled to at most this many
 SPIKE_MIN_DAYS = 2.5   # a spike's elevation must span at least this
 SPIKE_MAX_DAYS = 14.0  # ... and at most this: a longer time near the peak
                        # is a level (recurring levels plateau ~20 days),
@@ -363,6 +370,73 @@ def refine_onset(s, target_t, base, thresh):
     if i is None:
         return at[j]
     return 0.5 * (at[i] + at[j])
+
+
+def hinge_onset(s, d, base, thresh):
+    """Onset of an accelerating rise, by hinge fit on raw readings.
+
+    An accelerating rise leaves baseline so gently that the level
+    departure is detected long after the true onset (S02: the signal is
+    0.065 log at +9 days against noise sigma 0.083, so the departure
+    only clears the threshold near +18 days).  A quadratic hinge —
+    flat at base before t0, base + c*(t-t0)**2 after — extrapolates the
+    observed curvature back to the break.  The onset grid is searched
+    from the series start to the departure time; the fit is accepted
+    only when it beats the linear hinge (flat, then a straight rise)
+    clearly, so linear rises and steps keep their changepoint onset.
+    Returns the onset time, or None."""
+    lt, _levels = s.level_points()
+    at, ay = s.at, s.ay
+    if d is None or d >= len(lt) or not at:
+        return None
+    t_dep = lt[d]
+    sel = [(t, y) for t, y in zip(at, ay)
+           if t_dep - HINGE_PRE_DAYS <= t <= at[-1]]
+    if len(sel) < 12:
+        return None
+    step = max(1, len(sel) // HINGE_MAX_PTS)
+    sel = sel[::step]
+    ts = [p[0] for p in sel]
+    ys = [p[1] for p in sel]
+
+    def fit(t0, deg):
+        num = den = 0.0
+        for t, y in zip(ts, ys):
+            x = max(0.0, t - t0) ** deg
+            num += x * (y - base)
+            den += x * x
+        if den <= 0:
+            return None, float("inf")
+        coef = num / den
+        sse = 0.0
+        for t, y in zip(ts, ys):
+            x = max(0.0, t - t0) ** deg
+            sse += (y - base - coef * x) ** 2
+        return coef, sse
+
+    best_q = (float("inf"), None, None)
+    best_l = (float("inf"), None, None)
+    t0 = at[0]
+    while t0 <= t_dep:
+        c, sq = fit(t0, 2)
+        if sq < best_q[0]:
+            best_q = (sq, t0, c)
+        m, sl = fit(t0, 1)
+        if sl < best_l[0]:
+            best_l = (sl, t0, m)
+        t0 += HINGE_GRID
+    if best_q[1] is None or best_q[2] is None or best_q[2] <= 0:
+        return None
+    if best_l[0] <= 0 or best_q[0] >= HINGE_RATIO * best_l[0]:
+        return None
+    # the fitted curvature must explain a real rise by the end
+    if best_q[2] * (at[-1] - best_q[1]) ** 2 <= thresh:
+        return None
+    # the break must sit clearly before the detected departure: a
+    # hinge that merely re-dates the departure itself adds nothing
+    if t_dep - best_q[1] < 4.0:
+        return None
+    return best_q[1]
 
 
 def changepoint_onset(s, base, thresh, d=None):
@@ -811,6 +885,16 @@ def classify(ts, vs):
             cp = changepoint_onset(s, base, thresh, cand)
             if cp is not None:
                 onset = cp
+            if shape == "sustained_rise":
+                # an accelerating rise starts so gently that the
+                # departure — and the slope break — both sit far after
+                # the true onset; the curvature hinge extrapolates the
+                # break back (S02: 49.5 -> ~35).  It only fires when
+                # the quadratic fit clearly beats the linear one, so
+                # linear rises keep their changepoint onset
+                hg = hinge_onset(s, cand, base, thresh)
+                if hg is not None and hg < onset:
+                    onset = hg
         verdict = confirm(s, onset)
         if verdict == "ok":
             return (shape, round(clamp(onset, ts[0], ts[-1]), 4))
