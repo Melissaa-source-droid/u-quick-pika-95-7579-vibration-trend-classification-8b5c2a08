@@ -54,7 +54,13 @@ PRE_COUNT = 6          # confirmed change: readings strictly before onset
 PRE_SPAN = 10.0        # ... spanning at least this many days
 POST_COUNT = 7         # confirmed change: readings at/after onset
 POST_SPAN = 14.0       # ... spanning at least this many days
-RISE_LOG = 0.25        # end-vs-early-post level ratio for a rise
+RISE_LOG = 0.15        # end-vs-mid-post level ratio for a rise: a
+                       # plateau's late-vs-mid level stays within ~0.03
+                       # on every step case (dev-4/6, S04/05/06/16),
+                       # while a slow 0.012 log/day rise clears 0.15
+                       # over a ~13 day post window; 0.25 was too
+                       # strict for slow rises with short post windows
+                       # (a dense n=30000 rise read as a step)
 RESTART_GAP = 7.0      # a gap this long before a brief rise = restart
 SPIKE_MIN_DAYS = 2.5   # a spike's elevation must span at least this
 SPIKE_MAX_DAYS = 14.0  # ... and at most this: a longer time near the peak
@@ -364,8 +370,10 @@ def changepoint_onset(s, base, thresh, d=None):
     fits one straight line before and another after it.  A slow pre-onset
     drift has its own (gentle) line, so it cannot date the onset, and an
     early bump is absorbed by the before-line.  When d is given, the
-    split is searched at or after the departure; a split up to 7 days
-    earlier is used only when it fits clearly better (see below).
+    split is searched at or after the departure, and also over the whole
+    pre-departure range (a slow rise crosses the departure threshold
+    long after its break); an earlier split is used only when it fits
+    clearly better (see below).
     Returns None when the series is too short for a split."""
     lt, levels = s.level_points()
     n = len(levels)
@@ -419,15 +427,15 @@ def changepoint_onset(s, base, thresh, d=None):
         lo = max(lo, d)
     best, best_k = best_split(lo)
     if d is not None:
-        # the break may sit up to 7 days before the departure: the level
-        # crosses the departure threshold after the break (a gentle rise
-        # plus the +/-3.5 day level window lag it).  But an earlier split
-        # is only used when it fits clearly better - a pre-onset
-        # oscillation trough must not win on a marginal fit (dev-1: the
-        # trough at t=30 beats the onset split by 0.4% of SSE, while a
-        # genuinely earlier break beats it by ~46%)
-        lo_early = max(5, bisect.bisect_left(lt, lt[d] - 7.0))
-        best_e, best_ke = best_split(lo_early)
+        # The break may sit far before the departure: a slow rise
+        # crosses the departure threshold only long after it starts
+        # (a 0.012 log/day rise needs ~15 days to clear it), so the
+        # split is searched over the whole pre-departure range.  An
+        # earlier split is only used when it fits clearly better - a
+        # pre-onset oscillation trough must not win on a marginal fit
+        # (dev-1: the trough at t=30 beats the onset split by 0.4% of
+        # SSE, while a genuinely earlier break beats it by ~40%)
+        best_e, best_ke = best_split(5)
         if best_e is not None and best is not None and \
                 best_e < 0.9 * best:
             best, best_k = best_e, best_ke
@@ -554,7 +562,11 @@ def classify_shape(s, d, onset, base, thresh):
     # mid/post levels for the rise-vs-step test
     m = len(post)
     q = max(1, m // 4)
-    early_post = median(post[:q])
+    # the second quarter, not the first: the first quarter still holds
+    # the transition (a finite ramp keeps climbing through it), so a
+    # ramped step looks like a rise against the first quarter; by the
+    # second quarter a step has plateaued while a rise keeps climbing
+    mid_post = median(post[q:2 * q])
     late_post = median(post[-q:])
     # recovery: the end level came back at least halfway toward base
     recovered = (end_level - base) < 0.5 * (peak - base)
@@ -600,7 +612,7 @@ def classify_shape(s, d, onset, base, thresh):
     tail_level = median(levels[-3:])
     if tail_level - base <= 0.5 * thresh:
         return "no_change"
-    if late_post - early_post > RISE_LOG:
+    if late_post - mid_post > RISE_LOG:
         return "sustained_rise"
     return "step_stable"
 
@@ -668,29 +680,58 @@ def tail_check(s, base, thresh):
         if levels[k] <= base + 0.5 * thresh:
             m = k
             break
-    if m is None or m >= n - 1:
-        return None
-    tail_levels = levels[m + 1:]
-    tail_times = lt[m + 1:]
-    if len(tail_levels) < 2:
-        return None
-    if not all(l > base + 0.75 * thresh for l in tail_levels):
-        return None
-    tail_level = median(tail_levels)
-    # return to an earlier high regime: the tail level was seen before
-    if len(levels[:m + 1]) >= 5:
-        p75 = quantile(levels[:m + 1], 0.75)
-        if tail_level <= p75 + 0.5 * thresh:
-            return "no_change"
-    # restart transient: a long inactive gap right before the tail
-    pre = [t for t in s.at if t < tail_times[0]]
-    if pre and tail_times[0] - pre[-1] >= RESTART_GAP:
-        return "no_change"
-    # rule C time condition, then the ambiguous zone
-    mid = 0.5 * (lt[m] + tail_times[0])
-    if s.t[-1] - mid < 7.0:
-        return "insufficient_data"
-    return "insufficient_data"
+    if m is not None and m < n - 1:
+        tail_levels = levels[m + 1:]
+        tail_times = lt[m + 1:]
+        if len(tail_levels) >= 2 and \
+                all(l > base + 0.75 * thresh for l in tail_levels):
+            tail_level = median(tail_levels)
+            # return to an earlier high regime: the tail level was seen before
+            if len(levels[:m + 1]) >= 5:
+                p75 = quantile(levels[:m + 1], 0.75)
+                if tail_level <= p75 + 0.5 * thresh:
+                    return "no_change"
+            # restart transient: a long inactive gap right before the tail
+            pre = [t for t in s.at if t < tail_times[0]]
+            if pre and tail_times[0] - pre[-1] >= RESTART_GAP:
+                return "no_change"
+            # rule C time condition, then the ambiguous zone
+            mid = 0.5 * (lt[m] + tail_times[0])
+            if s.t[-1] - mid < 7.0:
+                return "insufficient_data"
+            return "insufficient_data"
+    # Raw-reading rule C: a tail of only 2-5 elevated readings is
+    # diluted by the +/-3.5 day level window (the window still holds
+    # mostly baseline readings, so the smoothed level never clears
+    # the departure line) and the level check above misses it.  Check
+    # the active readings directly: trailing readings all clearly
+    # elevated, the readings before them at baseline, and the tail's
+    # median above the full threshold so a noisy end cannot trigger it.
+    at, ay = s.at, s.ay
+    hi = base + 0.75 * thresh
+    cnt = 0
+    k = len(at) - 1
+    while k >= 0 and ay[k] > hi:
+        cnt += 1
+        k -= 1
+    if 2 <= cnt <= 5 and k >= 2:
+        tail = ay[k + 1:]
+        if median(tail) > base + thresh:
+            pre = ay[k - 2:k + 1]
+            if all(y <= base + 0.5 * thresh for y in pre):
+                # return to an earlier high regime: the tail level was seen before
+                if len(ay[:k + 1]) >= 5:
+                    p75 = quantile(ay[:k + 1], 0.75)
+                    if median(tail) <= p75 + 0.5 * thresh:
+                        return "no_change"
+                # restart transient: a long inactive gap right before the tail
+                if at[k + 1] - at[k] >= RESTART_GAP:
+                    return "no_change"
+                # rule C time condition on the full active timestamps
+                mid = 0.5 * (at[k] + at[k + 1])
+                if at[-1] - mid < 7.0:
+                    return "insufficient_data"
+    return None
 
 
 def classify(ts, vs):
